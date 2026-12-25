@@ -25,7 +25,7 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 REPO = "Solevaral/All-in-one-for-linux"
 CATALOG_URL = "https://raw.githubusercontent.com/Solevaral/All-in-one-modules/main/catalog.json"
 USER_AGENT = f"AllInOne-Linux/{VERSION}"
@@ -787,21 +787,66 @@ def zapret_import_config(conf: Path) -> None:
     info(f"   настройки взяты из {conf}")
 
 
+# Один запрос polkit на всю установку. Код фиксирован, пути передаются
+# отдельно через argv. -I -S исключает пользовательские модули Python.
+_ZAPRET_UPDATE = r"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+directory = Path("/opt/allinone/zapret")
+binary = directory / "zapret-rust"
+config = directory / "conf.env"
+unit = "zapret-rust.service"
+ctl = "/usr/bin/systemctl"
+directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+def stage(source, dest, mode):
+    with open(source, "rb") as src, dest.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+        os.fchmod(dst.fileno(), mode)
+
+with tempfile.TemporaryDirectory(dir=directory) as tmp:
+    new = Path(tmp, "new")
+    old = Path(tmp, "old")
+    stage(sys.argv[1], new, 0o755)
+    status = subprocess.run([ctl, "is-active", "--quiet", unit]).returncode
+    if status not in (0, 3, 4):
+        sys.exit("Не удалось проверить состояние zapret-rust")
+    if len(sys.argv) > 2 and not os.path.lexists(config):
+        staged = Path(tmp, "config")
+        stage(sys.argv[2], staged, 0o644)
+        os.link(staged, config)
+    if binary.exists():
+        os.link(binary, old)
+    os.replace(new, binary)
+    if status == 0:
+        try:
+            subprocess.run([ctl, "try-restart", unit], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            if old.exists():
+                os.replace(old, binary)
+                subprocess.run([ctl, "restart", unit], check=True)
+            else:
+                binary.unlink()
+            raise
+"""
+
+
 def zapret_install(asset: dict, conf: Path | None) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         new = Path(tmp, "zapret-rust")
         download(asset["browser_download_url"], new, asset["name"])
-        was_active = systemctl_state(ZAPRET_UNIT) == "active"
-        if was_active:
-            info("   останавливаю службу zapret-rust")
-            run_root(["systemctl", "stop", ZAPRET_UNIT])
-        run_root(["install", "-d", "-m", "755", str(ZAPRET_DIR)])
-        run_root(["install", "-m", "755", "-o", "root", "-g", "root", str(new), str(ZAPRET_BIN)])
-        if conf:
-            zapret_import_config(conf)
-        if was_active:
-            run_root(["systemctl", "start", ZAPRET_UNIT])
-            info("   служба zapret-rust снова запущена")
+        args = ["/usr/bin/python3", "-I", "-S", "-c", _ZAPRET_UPDATE, str(new)]
+        if conf and not (ZAPRET_DIR / "conf.env").exists():
+            local_conf = Path(tmp, "conf.env")
+            shutil.copyfile(conf, local_conf)
+            args.append(str(local_conf))
+        if run_root(args, check=False).returncode:
+            raise AioError("Установка zapret-rust отменена или завершилась ошибкой.")
     write_text(APPS_DIR / "allinone-zapret.desktop",
                desktop_entry("zapret", f"{self_command()} zapret", "network-wired",
                              "Настройка zapret: стратегия, Game Filter, служба", "Network;", terminal=True))
